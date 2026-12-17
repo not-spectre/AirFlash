@@ -118,12 +118,17 @@ public static class ReceiverAggregator
                 var suffix = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(source.ServiceType + "|" + source.Instance)))[..16];
                 physical[i] = physical[i] with { Id = $"endpoint:{physical[i].Id}#{suffix}" };
             }
+        // EXPERIMENT (fork only): also list each member of a native HomePod stereo
+        // pair as an independent receiver, so a software stereo group can address
+        // the paired speakers separately while the pair stays intact in Apple Home.
+        var pairMembers = physical.Where(r => r.StereoId.Length > 0)
+            .Select(r => r with { StereoId = "", GroupName = "", IsLeader = false });
         return physical.Where(r => r.StereoId.Length == 0).Concat(physical.Where(r => r.StereoId.Length > 0).GroupBy(r => r.StereoId).Select(group =>
         {
             var members = group.OrderByDescending(r => r.IsLeader).ThenBy(r => r.Id, StringComparer.Ordinal).ToArray();
             var leader = members[0];
             return leader with { Id = $"stereo:{group.Key}", Name = leader.GroupName.Length > 0 ? leader.GroupName : leader.Name, Members = members, Aliases = [] };
-        })).OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        })).Concat(pairMembers).OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
     }
     private static string Identity(ServiceRecord service)
     {
