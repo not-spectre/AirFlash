@@ -1045,3 +1045,48 @@ fn a_sender_records_an_announce_without_becoming_a_follower() {
     assert_eq!(state.bmca_probes, 0);
     assert!(!state.announce_probe_due(next_probe));
 }
+
+#[test]
+fn delay_requests_are_stamped_on_arrival_not_when_the_loop_wakes() {
+    let (peer, remote_event, remote_general) = crate::test_net::ptp_receiver_sockets();
+    remote_general
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let event = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let general = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local_event = event.local_addr().unwrap();
+    let clock = Clock::new();
+    let timer = PtpMaster::from_sockets(vec![peer], vec![], clock.clone(), event, general).unwrap();
+    timer.activate(peer, "127.0.0.1".parse().unwrap());
+    let mut buffer = [0u8; 2048];
+    let mut lags = Vec::new();
+    for sequence in 0..60u16 {
+        let mut request = header(1, 44, 8, sequence, 0x0408, 0);
+        let sent = clock.now_ns();
+        timestamp(&mut request[34..44], sent);
+        remote_event.send_to(&request, local_event).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            let Ok((n, _)) = remote_general.recv_from(&mut buffer) else {
+                continue;
+            };
+            if n == 54
+                && buffer[0] & 15 == 9
+                && u16::from_be_bytes([buffer[30], buffer[31]]) == sequence
+            {
+                let received = read_timestamp(&buffer[34..44]).unwrap();
+                lags.push(received.saturating_sub(sent));
+                break;
+            }
+        }
+        // Land requests at different points of the sender loop's sleep cycle.
+        thread::sleep(Duration::from_micros(3_100));
+    }
+    assert!(lags.len() >= 45, "only {} delay requests were answered", lags.len());
+    lags.sort_unstable();
+    let median = lags[lags.len() / 2];
+    // The loop sleeps 2 ms between socket polls. A receive stamp taken when the
+    // loop wakes lags arrival by about a millisecond on average; a stamp taken
+    // on arrival does not.
+    assert!(median < 500_000, "receive stamps lag arrival by a median of {median} ns");
+}

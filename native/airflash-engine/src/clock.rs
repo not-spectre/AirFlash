@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -186,6 +187,14 @@ pub struct PtpMaster {
     network: Arc<Mutex<NetworkSnapshot>>,
     cancel: Cancellation,
     worker: Option<JoinHandle<()>>,
+    receiver: Option<JoinHandle<()>>,
+}
+/// An event-port packet with the moment it left the socket.
+struct EventPacket {
+    data: Vec<u8>,
+    addr: SocketAddr,
+    local_received: u64,
+    received_at: Instant,
 }
 #[derive(Default)]
 struct PeerState {
@@ -914,8 +923,15 @@ impl PtpMaster {
         event: UdpSocket,
         general: UdpSocket,
     ) -> Result<Self> {
-        event.set_nonblocking(true)?;
+        // The event port carries Sync, Delay_Req and Pdelay_Req, whose receive
+        // time is what a Delay_Resp reports. A dedicated thread blocks on it and
+        // stamps each packet as it arrives; polling it between 2 ms sleeps put
+        // up to a few milliseconds of random error into every receiver's path
+        // delay, which a native stereo pair hears as alignment corrections.
+        event.set_nonblocking(false)?;
+        event.set_read_timeout(Some(Duration::from_millis(20)))?;
         general.set_nonblocking(true)?;
+        let event = Arc::new(event);
         let clock_id = rand::random::<u64>() & 0x7fff_ffff_ffff_ffff;
         let received = Arc::new(AtomicU64::new(0));
         let rx = received.clone();
@@ -940,6 +956,20 @@ impl PtpMaster {
         let priority_state = mmcss.clone();
         let network = Arc::new(Mutex::new(NetworkSnapshot::default()));
         let worker_network = network.clone();
+        let (event_tx, event_rx) = mpsc::channel::<EventPacket>();
+        let receiver = {
+            let socket = event.clone();
+            let clock = clock.clone();
+            let stop = cancel.clone();
+            let network = network.clone();
+            thread::Builder::new()
+                .name("airplay-ptp-rx".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let _priority = crate::wasapi::Mmcss::clock();
+                    receive_event_packets(&socket, &clock, &stop, &network, &event_tx);
+                })?
+        };
         let worker = thread::Builder::new()
             .name("airplay-ptp".into())
             .spawn(move || {
@@ -952,6 +982,7 @@ impl PtpMaster {
                     let _priority = priority;
                     ptp_loop(
                         &event,
+                        &event_rx,
                         &general,
                         &peers,
                         &clock,
@@ -967,6 +998,7 @@ impl PtpMaster {
                     let _ = priority_state;
                     ptp_loop(
                         &event,
+                        &event_rx,
                         &general,
                         &peers,
                         &clock,
@@ -986,6 +1018,7 @@ impl PtpMaster {
             network,
             cancel,
             worker: Some(worker),
+            receiver: Some(receiver),
         })
     }
     /// SETPEERS establishes the session's timing relationship. Send fresh timing
@@ -1278,6 +1311,7 @@ fn respond_to_delay(
 #[allow(clippy::too_many_arguments)]
 fn ptp_loop(
     event: &UdpSocket,
+    event_rx: &mpsc::Receiver<EventPacket>,
     general: &UdpSocket,
     peers: &[IpAddr],
     clock: &Clock,
@@ -1367,99 +1401,189 @@ fn ptp_loop(
             cycle_sequence = cycle_sequence.wrapping_add(1);
             next_sync = now + Duration::from_millis(125);
         }
-        for (socket_index, socket) in [event, general].into_iter().enumerate() {
-            let until = Instant::now() + Duration::from_millis(1);
-            for _ in 0..128 {
-                if Instant::now() >= until {
+        // Event-port packets arrive already stamped by the receiver thread, so
+        // handling them here, after a sleep, no longer moves their timestamps.
+        while let Ok(packet) = event_rx.try_recv() {
+            handle_packet(
+                0,
+                &packet.data,
+                packet.addr,
+                packet.local_received,
+                packet.received_at,
+                event,
+                general,
+                peers,
+                clock,
+                clock_id,
+                rx,
+                state,
+                network,
+            );
+        }
+        let until = Instant::now() + Duration::from_millis(1);
+        for _ in 0..128 {
+            if Instant::now() >= until {
+                break;
+            }
+            let (n, addr) = match general.recv_from(&mut buf) {
+                Ok(packet) => packet,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let mut counters = network.lock().unwrap();
+                    counters.receive_errors += 1;
+                    counters.last_receive_error =
+                        Some(SocketFailure::new("receive_general", &error));
                     break;
                 }
-                let (n, addr) = match socket.recv_from(&mut buf) {
-                    Ok(packet) => packet,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        let mut counters = network.lock().unwrap();
-                        counters.receive_errors += 1;
-                        counters.last_receive_error = Some(SocketFailure::new(
-                            if socket_index == 0 {
-                                "receive_event"
-                            } else {
-                                "receive_general"
-                            },
-                            &error,
-                        ));
-                        break;
-                    }
-                };
-                {
-                    let mut counters = network.lock().unwrap();
-                    if socket_index == 0 {
-                        counters.event_received += 1;
-                    } else {
-                        counters.general_received += 1;
-                    }
-                    if !peers.contains(&addr.ip()) {
-                        counters.unknown_peer += 1;
-                        continue;
-                    }
-                }
-                let local_received = clock.now_ns();
-                let received_at = Instant::now();
-                let mut states = state.lock().unwrap();
-                let s = states.get_mut(&addr.ip()).unwrap();
-                s.packets.raw_received += 1;
-                let rejection = if ![319, 320].contains(&addr.port()) {
-                    Some("source_port")
-                } else {
-                    packet_rejection(&buf[..n])
-                };
-                if let Some(reason) = rejection {
-                    s.reject(reason);
-                    continue;
-                }
-                rx.fetch_add(1, Ordering::Relaxed);
-                let kind = buf[0] & 0xf;
-                s.packets.received_by_type[usize::from(kind)] += 1;
-                if !s.active {
-                    continue;
-                }
-                if kind == 11 {
-                    note_announce_identity(s, &buf[..n], received_at);
-                    if !s.follow {
-                        s.record_announce_dataset(&buf[..n], clock_id);
-                    }
-                }
-                if s.follow && [0, 8, 9, 11, 12].contains(&kind) {
-                    followed_packet(s, &buf[..n], local_received, received_at, clock_id);
-                }
-                if kind == 12 {
-                    for grant in unicast_grants(&buf[..n], clock_id, &mut s.signaling_sequence) {
-                        if send_ptp(general, &grant, (addr.ip(), 320).into(), s, "grant") {
-                            s.grants += 1;
-                        }
-                    }
-                }
-                respond_to_delay(
-                    event,
-                    general,
-                    addr.ip(),
-                    &buf[..n],
-                    local_received,
-                    clock,
-                    clock_id,
-                    s,
-                    received_at,
-                );
-            }
+            };
+            let local_received = clock.now_ns();
+            let received_at = Instant::now();
+            handle_packet(
+                1,
+                &buf[..n],
+                addr,
+                local_received,
+                received_at,
+                event,
+                general,
+                peers,
+                clock,
+                clock_id,
+                rx,
+                state,
+                network,
+            );
         }
         thread::sleep(Duration::from_millis(2));
     }
+}
+/// Blocks on the PTP event port and stamps every packet the moment it arrives.
+fn receive_event_packets(
+    socket: &UdpSocket,
+    clock: &Clock,
+    stop: &Cancellation,
+    network: &Mutex<NetworkSnapshot>,
+    packets: &mpsc::Sender<EventPacket>,
+) {
+    let mut buf = [0u8; 2048];
+    while !stop.is_cancelled() {
+        match socket.recv_from(&mut buf) {
+            Ok((n, addr)) => {
+                let local_received = clock.now_ns();
+                let received_at = Instant::now();
+                let packet = EventPacket {
+                    data: buf[..n].to_vec(),
+                    addr,
+                    local_received,
+                    received_at,
+                };
+                if packets.send(packet).is_err() {
+                    return;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => {
+                {
+                    let mut counters = network.lock().unwrap();
+                    counters.receive_errors += 1;
+                    counters.last_receive_error = Some(SocketFailure::new("receive_event", &error));
+                }
+                // A persistent error (for example ICMP port unreachable) must not spin.
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn handle_packet(
+    socket_index: usize,
+    data: &[u8],
+    addr: SocketAddr,
+    local_received: u64,
+    received_at: Instant,
+    event: &UdpSocket,
+    general: &UdpSocket,
+    peers: &[IpAddr],
+    clock: &Clock,
+    clock_id: u64,
+    rx: &AtomicU64,
+    state: &Mutex<HashMap<IpAddr, PeerState>>,
+    network: &Mutex<NetworkSnapshot>,
+) {
+    {
+        let mut counters = network.lock().unwrap();
+        if socket_index == 0 {
+            counters.event_received += 1;
+        } else {
+            counters.general_received += 1;
+        }
+        if !peers.contains(&addr.ip()) {
+            counters.unknown_peer += 1;
+            return;
+        }
+    }
+    let mut states = state.lock().unwrap();
+    let s = states.get_mut(&addr.ip()).unwrap();
+    s.packets.raw_received += 1;
+    let rejection = if ![319, 320].contains(&addr.port()) {
+        Some("source_port")
+    } else {
+        packet_rejection(data)
+    };
+    if let Some(reason) = rejection {
+        s.reject(reason);
+        return;
+    }
+    rx.fetch_add(1, Ordering::Relaxed);
+    let kind = data[0] & 0xf;
+    s.packets.received_by_type[usize::from(kind)] += 1;
+    if !s.active {
+        return;
+    }
+    if kind == 11 {
+        note_announce_identity(s, data, received_at);
+        if !s.follow {
+            s.record_announce_dataset(data, clock_id);
+        }
+    }
+    if s.follow && [0, 8, 9, 11, 12].contains(&kind) {
+        followed_packet(s, data, local_received, received_at, clock_id);
+    }
+    if kind == 12 {
+        for grant in unicast_grants(data, clock_id, &mut s.signaling_sequence) {
+            if send_ptp(general, &grant, (addr.ip(), 320).into(), s, "grant") {
+                s.grants += 1;
+            }
+        }
+    }
+    respond_to_delay(
+        event,
+        general,
+        addr.ip(),
+        data,
+        local_received,
+        clock,
+        clock_id,
+        s,
+        received_at,
+    );
 }
 impl Drop for PtpMaster {
     fn drop(&mut self) {
         self.cancel.cancel();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        // The receiver wakes within its 20 ms read timeout and sees the cancel.
+        if let Some(receiver) = self.receiver.take() {
+            let _ = receiver.join();
         }
     }
 }
