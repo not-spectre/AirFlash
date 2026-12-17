@@ -48,7 +48,12 @@ public static class SoftwareStereo
     {
         var nativePair = roots.FirstOrDefault(r => r.IsGroup && r.Id == id);
         if (nativePair is not null) return nativePair;
-        var found = physical.FirstOrDefault(r => r.Id == id || r.Aliases.Contains(id, StringComparer.Ordinal));
+        bool Matches(Receiver r) => r.Id == id || r.Aliases.Contains(id, StringComparer.Ordinal);
+        // EXPERIMENT (fork only): prefer the independently listed copy of a native
+        // pair member, so a software group can address paired speakers separately.
+        var independent = physical.FirstOrDefault(r => r.StereoId.Length == 0 && !r.IsGroup && Matches(r));
+        if (independent is not null) return independent;
+        var found = physical.FirstOrDefault(Matches);
         if (found is not null && roots.Any(r => r.IsGroup && r.Members.Any(m => m.Id == found.Id)))
             found = found with { StereoId = found.StereoId.Length > 0 ? found.StereoId : "native" };
         return found;
